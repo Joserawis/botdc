@@ -1,0 +1,16 @@
+# Wajib
+DISCORD_TOKEN=token_bot_kamu
+
+# Opsional — default prefix kalau server belum set custom prefix pakai /setprefix
+COMMAND_PREFIX=!
+
+# Wajib buat command admin (addduit, setjabatan, dll) — pisah pakai koma kalau lebih dari 1
+ADMIN_IDS=123456789012345678
+
+# Opsional — kalau diisi, slash command langsung muncul instan cuma di server ini.
+# Enak buat testing. Kosongkan / hapus baris ini kalau sudah mau publish ke banyak server.
+# GUILD_ID=123456789012345678
+
+# Opsional — WAJIB diisi kalau pakai Railway Volume, arahkan ke path mount volume-nya.
+# Tanpa ini, database SQLite bakal ke-reset tiap kali kamu redeploy!
+# DB_PATH=/data/economy.db

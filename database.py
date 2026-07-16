@@ -1,145 +1,126 @@
-import json
-import sqlite3
-import time
-from pathlib import Path
+import os
 
-DB_PATH = Path(__file__).parent / "data" / "economy.db"
+import discord
+from discord import app_commands
+from discord.ext import commands
 
-
-def get_connection():
-    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    return conn
+import config
+import database as db
 
 
-def _migrate(conn: sqlite3.Connection):
-    columns = {row[1] for row in conn.execute("PRAGMA table_info(users)").fetchall()}
-    migrations = {
-        "work_count": "INTEGER NOT NULL DEFAULT 0",
-        "last_rob": "REAL DEFAULT 0",
-        "rob_success": "INTEGER NOT NULL DEFAULT 0",
-        "rob_fail": "INTEGER NOT NULL DEFAULT 0",
-        "robbed_count": "INTEGER NOT NULL DEFAULT 0",
-    }
-    for col, typedef in migrations.items():
-        if col not in columns:
-            conn.execute(f"ALTER TABLE users ADD COLUMN {col} {typedef}")
+async def get_prefix(bot: commands.Bot, message: discord.Message):
+    """Prefix dinamis: tiap server bisa punya prefix sendiri (lihat /setprefix)."""
+    default = config.COMMAND_PREFIX
+    if message.guild is None:
+        return commands.when_mentioned_or(default)(bot, message)
+    prefix = db.get_guild_prefix(message.guild.id, default)
+    return commands.when_mentioned_or(prefix)(bot, message)
 
 
-def init_db():
-    with get_connection() as conn:
-        conn.executescript("""
-            CREATE TABLE IF NOT EXISTS users (
-                user_id INTEGER PRIMARY KEY,
-                balance INTEGER NOT NULL DEFAULT 500,
-                job_level INTEGER NOT NULL DEFAULT 0,
-                job_exp INTEGER NOT NULL DEFAULT 0,
-                work_count INTEGER NOT NULL DEFAULT 0,
-                last_work REAL DEFAULT 0,
-                last_daily REAL DEFAULT 0,
-                last_rob REAL DEFAULT 0,
-                rob_success INTEGER NOT NULL DEFAULT 0,
-                rob_fail INTEGER NOT NULL DEFAULT 0,
-                robbed_count INTEGER NOT NULL DEFAULT 0,
-                inventory TEXT NOT NULL DEFAULT '{}',
-                active_boosts TEXT NOT NULL DEFAULT '{}'
-            );
+class DCBot(commands.Bot):
+    def __init__(self):
+        intents = discord.Intents.default()
+        intents.message_content = True
+        intents.members = True
 
-            CREATE TABLE IF NOT EXISTS transactions (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id INTEGER NOT NULL,
-                type TEXT NOT NULL,
-                amount INTEGER NOT NULL,
-                description TEXT,
-                created_at REAL NOT NULL
-            );
-        """)
-        _migrate(conn)
-        conn.commit()
+        super().__init__(
+            command_prefix=get_prefix,
+            intents=intents,
+            help_command=None,
+        )
+
+    async def setup_hook(self):
+        db.init_db()
+        await self.load_extension("cogs.economy")
+        await self.load_extension("cogs.shop")
+        await self.load_extension("cogs.casino")
+        await self.load_extension("cogs.admin")
+
+        # Kalau GUILD_ID diisi di .env, slash command langsung muncul instan
+        # di server itu (enak buat testing). Tanpa GUILD_ID, sync global
+        # (bisa butuh sampai ~1 jam buat muncul di semua server).
+        guild_id = os.getenv("GUILD_ID")
+        if guild_id:
+            guild = discord.Object(id=int(guild_id))
+            self.tree.copy_global_to(guild=guild)
+            synced = await self.tree.sync(guild=guild)
+            print(f"✅ {len(synced)} slash command di-sync ke guild {guild_id} (instan)")
+        else:
+            synced = await self.tree.sync()
+            print(f"✅ {len(synced)} slash command di-sync global (bisa telat muncul ~1 jam)")
+
+    async def on_ready(self):
+        print(f"🤖 Bot online sebagai {self.user} (ID: {self.user.id})")
+        print(f"📡 Prefix default: {config.COMMAND_PREFIX} | Slash: /")
+        if config.ADMIN_IDS:
+            print(f"🔧 Admin IDs: {config.ADMIN_IDS}")
+        await self.change_presence(
+            activity=discord.Game(name="/bantuan | Ekonomi & Casino")
+        )
+
+    async def on_command_error(self, ctx: commands.Context, error: commands.CommandError):
+        # Ini nangkep error dari prefix command DAN hybrid command (termasuk yang
+        # dipanggil lewat slash), jadi cukup 1 tempat buat handle semua.
+        error = getattr(error, "original", error)
+
+        if isinstance(error, commands.CommandNotFound):
+            return
+        if isinstance(error, commands.CheckFailure):
+            await ctx.send("❌ Kamu tidak punya izin untuk command ini.")
+            return
+        if isinstance(error, commands.MissingRequiredArgument):
+            await ctx.send(f"❌ Argumen `{error.param.name}` belum diisi. Cek `/bantuan` buat formatnya.")
+            return
+        if isinstance(error, commands.MemberNotFound):
+            await ctx.send(f"❌ User `{error.argument}` tidak ditemukan di server ini.")
+            return
+        if isinstance(error, commands.BadArgument):
+            await ctx.send(f"❌ Format argumen salah: {error}")
+            return
+        if isinstance(error, commands.CommandOnCooldown):
+            await ctx.send(f"⏳ Tunggu **{error.retry_after:.0f} detik** lagi.")
+            return
+        if isinstance(error, commands.NoPrivateMessage):
+            await ctx.send("❌ Command ini cuma bisa dipakai di server, bukan DM.")
+            return
+
+        print(f"⚠️ Unhandled command error di '{ctx.command}': {error!r}")
+        try:
+            await ctx.send("❌ Ada error pas menjalankan command ini. Coba lagi, atau hubungi admin.")
+        except discord.HTTPException:
+            pass
 
 
-def get_user(user_id: int) -> dict:
-    with get_connection() as conn:
-        row = conn.execute(
-            "SELECT * FROM users WHERE user_id = ?", (user_id,)
-        ).fetchone()
-
-        if row is None:
-            from config import STARTING_BALANCE
-            conn.execute(
-                "INSERT INTO users (user_id, balance) VALUES (?, ?)",
-                (user_id, STARTING_BALANCE),
-            )
-            conn.commit()
-            return get_user(user_id)
-
-        return {
-            "user_id": row["user_id"],
-            "balance": row["balance"],
-            "job_level": row["job_level"],
-            "job_exp": row["job_exp"],
-            "work_count": row["work_count"] if "work_count" in row.keys() else 0,
-            "last_work": row["last_work"],
-            "last_daily": row["last_daily"],
-            "last_rob": row["last_rob"] if "last_rob" in row.keys() else 0,
-            "rob_success": row["rob_success"] if "rob_success" in row.keys() else 0,
-            "rob_fail": row["rob_fail"] if "rob_fail" in row.keys() else 0,
-            "robbed_count": row["robbed_count"] if "robbed_count" in row.keys() else 0,
-            "inventory": json.loads(row["inventory"]),
-            "active_boosts": json.loads(row["active_boosts"]),
-        }
-
-
-def update_user(user_id: int, **kwargs):
-    if not kwargs:
+def main():
+    if not config.DISCORD_TOKEN:
+        print("❌ DISCORD_TOKEN tidak ditemukan!")
+        print("Buat file .env dan isi DISCORD_TOKEN=token_bot_kamu")
         return
 
-    fields = []
-    values = []
-    for key, value in kwargs.items():
-        if key in ("inventory", "active_boosts") and isinstance(value, dict):
-            value = json.dumps(value)
-        fields.append(f"{key} = ?")
-        values.append(value)
+    bot = DCBot()
 
-    values.append(user_id)
-    with get_connection() as conn:
-        conn.execute(
-            f"UPDATE users SET {', '.join(fields)} WHERE user_id = ?",
-            values,
-        )
-        conn.commit()
+    @bot.tree.error
+    async def on_app_command_error(interaction: discord.Interaction, error: app_commands.AppCommandError):
+        # Fallback buat error yang kejadian SEBELUM hybrid command sempat jalan
+        # (misal: interaction check gagal di level app_commands, bukan di ext.commands).
+        error = getattr(error, "original", error)
+        msg = "❌ Ada error pas menjalankan command ini."
+        if isinstance(error, app_commands.MissingPermissions):
+            msg = "❌ Kamu tidak punya izin untuk command ini."
+        elif isinstance(error, app_commands.CommandOnCooldown):
+            msg = f"⏳ Tunggu **{error.retry_after:.0f} detik** lagi."
 
+        try:
+            if interaction.response.is_done():
+                await interaction.followup.send(msg, ephemeral=True)
+            else:
+                await interaction.response.send_message(msg, ephemeral=True)
+        except discord.HTTPException:
+            pass
+        print(f"⚠️ Unhandled app command error: {error!r}")
 
-def add_balance(user_id: int, amount: int, tx_type: str, description: str = ""):
-    user = get_user(user_id)
-    new_balance = user["balance"] + amount
-    update_user(user_id, balance=new_balance)
-
-    with get_connection() as conn:
-        conn.execute(
-            "INSERT INTO transactions (user_id, type, amount, description, created_at) VALUES (?, ?, ?, ?, ?)",
-            (user_id, tx_type, amount, description, time.time()),
-        )
-        conn.commit()
-
-    return new_balance
+    bot.run(config.DISCORD_TOKEN)
 
 
-def get_leaderboard(limit: int = 10) -> list:
-    with get_connection() as conn:
-        rows = conn.execute(
-            "SELECT user_id, balance, job_level, work_count FROM users ORDER BY balance DESC LIMIT ?",
-            (limit,),
-        ).fetchall()
-        return [dict(row) for row in rows]
-
-
-def get_work_leaderboard(limit: int = 10) -> list:
-    with get_connection() as conn:
-        rows = conn.execute(
-            "SELECT user_id, balance, job_level, work_count FROM users ORDER BY work_count DESC LIMIT ?",
-            (limit,),
-        ).fetchall()
-        return [dict(row) for row in rows]
+if __name__ == "__main__":
+    main()
